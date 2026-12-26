@@ -1,0 +1,46 @@
+name: Build WhisperAX IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Download official source
+        run: |
+          git clone --depth 1 --branch v1.2.0 https://github.com/argmaxinc/argmax-oss-swift.git source
+      - name: Prepare iPhone target
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/Examples/WhisperAX/WhisperAX.xcodeproj/project.pbxproj')
+          lines = p.read_text().splitlines(keepends=True)
+          p.write_text(''.join(line for line in lines if not (line.strip().endswith(',') and ('1621BFDF2B74BF6E007FA014' in line or '1683EFF22B9FAFAD002448CD' in line))))
+          PY
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild -version
+          xcodebuild -project source/Examples/WhisperAX/WhisperAX.xcodeproj \
+            -scheme WhisperAX \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' ARCHS=arm64 build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          ditto build/Build/Products/Release-iphoneos/WhisperAX.app Payload/WhisperAX.app
+          cp source/LICENSE Payload/WhisperAX.app/Argmax-LICENSE.txt
+          lipo -archs Payload/WhisperAX.app/WhisperAX
+          zip -qry WhisperAX.ipa Payload
+          unzip -t WhisperAX.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: WhisperAX-iPhone
+          path: WhisperAX.ipa
+          if-no-files-found: error
+          retention-days: 7
