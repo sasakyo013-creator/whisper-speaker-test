@@ -1,0 +1,342 @@
+name: Build WhisperAX Correction IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Download official source
+        run: |
+          git clone --depth 1 --branch v1.2.0 https://github.com/argmaxinc/argmax-oss-swift.git source
+          test "$(git -C source rev-parse HEAD)" = "a2e6e622cb6d26dda8df9f3182bd72575432e655"
+      - name: Add correction editor
+        run: |
+          cat > editor.swift <<'SWIFT'
+          
+          // Local correction prototype. The recognition results remain unchanged.
+          private struct CorrectionRow: Codable, Identifiable {
+              var id = UUID()
+              let start: Float
+              let end: Float
+              let original: String
+              let originalSpeakerIDs: [Int]
+              let originalSpeakerID: Int
+              var text: String
+              var speakerID: Int
+          
+              init(start: Float, end: Float, text: String, speakers: [Int]) {
+                  self.start = start
+                  self.end = end
+                  self.original = text
+                  self.originalSpeakerIDs = speakers
+                  self.originalSpeakerID = speakers.count == 1 ? speakers[0] : (speakers.isEmpty ? -1 : -2)
+                  self.text = text
+                  self.speakerID = originalSpeakerID
+              }
+          }
+          
+          private struct CorrectionArchive: Codable {
+              let formatVersion: Int
+              let rawTranscript: String
+              let speakerNames: [Int: String]
+              let rows: [CorrectionRow]
+          }
+          
+          private struct CorrectionFile: FileDocument {
+              static var readableContentTypes: [UTType] { [.json] }
+              var data: Data
+          
+              init(data: Data) { self.data = data }
+          
+              init(configuration: ReadConfiguration) throws {
+                  guard let contents = configuration.file.regularFileContents else {
+                      throw CocoaError(.fileReadCorruptFile)
+                  }
+                  data = contents
+              }
+          
+              func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+                  FileWrapper(regularFileWithContents: data)
+              }
+          }
+          
+          private struct CorrectionEditor: View {
+              @Environment(\.dismiss) private var dismiss
+              @Binding var rows: [CorrectionRow]
+              @Binding var names: [Int: String]
+              let rawTranscript: String
+              @State private var search = ""
+              @State private var find = ""
+              @State private var replacement = ""
+              @State private var showReplace = false
+              @State private var showExporter = false
+              @State private var document = CorrectionFile(data: Data())
+              @State private var message = ""
+              @State private var showMessage = false
+          
+              private var assignedIDs: [Int] {
+                  Array(Set(rows.map(\.speakerID).filter { $0 >= 0 })).sorted()
+              }
+          
+              private var speakerOptions: [Int] {
+                  Array(Set(assignedIDs + rows.flatMap(\.originalSpeakerIDs) + Array(0..<6))).sorted()
+              }
+          
+              private func speakerName(_ id: Int) -> String {
+                  if id == -1 { return "話者不明" }
+                  if id == -2 { return "複数話者" }
+                  let custom = names[id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                  return custom.isEmpty ? "話者\(id + 1)" : custom
+              }
+          
+              private var filteredIndices: [Int] {
+                  let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+                  return rows.indices.filter { i in
+                      query.isEmpty || rows[i].text.localizedCaseInsensitiveContains(query)
+                          || rows[i].original.localizedCaseInsensitiveContains(query)
+                          || speakerName(rows[i].speakerID).localizedCaseInsensitiveContains(query)
+                  }
+              }
+          
+              private var correctedText: String {
+                  rows.map { row in
+                      "[\(String(format: "%.2f", row.start))–\(String(format: "%.2f", row.end))] \(speakerName(row.speakerID)): \(row.text)"
+                  }.joined(separator: "\n")
+              }
+          
+              private var matchCount: Int {
+                  guard !find.isEmpty else { return 0 }
+                  return rows.reduce(0) { $0 + ($1.text.contains(find) ? 1 : 0) }
+              }
+          
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section {
+                              Text("原文は変更せず、修正版を別に保存します。新しい音声を処理する前にJSONを保存してください。")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                              Button("修正結果をJSONで保存", systemImage: "square.and.arrow.down") {
+                                  do {
+                                      let encoder = JSONEncoder()
+                                      encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                                      document = CorrectionFile(data: try encoder.encode(
+                                          CorrectionArchive(formatVersion: 1, rawTranscript: rawTranscript,
+                                                            speakerNames: names, rows: rows)
+                                      ))
+                                      showExporter = true
+                                  } catch {
+                                      message = error.localizedDescription
+                                      showMessage = true
+                                  }
+                              }
+                              ShareLink(item: correctedText) {
+                                  Label("修正版テキストを共有", systemImage: "square.and.arrow.up")
+                              }
+                          }
+                          if !assignedIDs.isEmpty {
+                              Section("話者名") {
+                                  ForEach(assignedIDs, id: \.self) { id in
+                                      TextField("話者\(id + 1)", text: Binding(
+                                          get: { names[id] ?? "" },
+                                          set: { names[id] = $0 }
+                                      ))
+                                      .accessibilityLabel("話者\(id + 1)の名前")
+                                  }
+                              }
+                          }
+                          Section("一括修正") {
+                              TextField("修正前の文字", text: $find)
+                              TextField("修正後の文字（空欄で削除）", text: $replacement)
+                              Button("全\(matchCount)発言を置換") { showReplace = true }
+                                  .disabled(find.isEmpty || matchCount == 0 || find == replacement)
+                          }
+                          Section("発言 \(rows.count)件") {
+                              ForEach(filteredIndices, id: \.self) { index in
+                                  NavigationLink {
+                                      CorrectionRowEditor(row: $rows[index], options: speakerOptions, names: names)
+                                  } label: {
+                                      VStack(alignment: .leading, spacing: 4) {
+                                          HStack {
+                                              Text(speakerName(rows[index].speakerID))
+                                              Spacer()
+                                              Text(String(format: "%.2f秒", rows[index].start))
+                                          }
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                          Text(rows[index].text.isEmpty ? "（空欄）" : rows[index].text)
+                                          if rows[index].text != rows[index].original || rows[index].speakerID != rows[index].originalSpeakerID {
+                                              Text("修正済み").font(.caption).foregroundStyle(.blue)
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      .navigationTitle("文字起こし修正")
+                      .searchable(text: $search, prompt: "発言・話者を検索")
+                      .toolbar {
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("完了") { dismiss() }
+                          }
+                      }
+                      .confirmationDialog("該当する発言を一括置換しますか？", isPresented: $showReplace) {
+                          Button("置換する") {
+                              guard !find.isEmpty else { return }
+                              for index in rows.indices {
+                                  rows[index].text = rows[index].text.replacingOccurrences(of: find, with: replacement)
+                              }
+                          }
+                          Button("キャンセル", role: .cancel) {}
+                      }
+                      .fileExporter(isPresented: $showExporter, document: document, contentType: .json,
+                                    defaultFilename: "WhisperAX-correction") { result in
+                          switch result {
+                          case .success: message = "修正結果をファイルに保存しました。"
+                          case .failure(let error): message = error.localizedDescription
+                          }
+                          showMessage = true
+                      }
+                      .alert("保存結果", isPresented: $showMessage) {
+                          Button("OK", role: .cancel) {}
+                      } message: { Text(message) }
+                  }
+              }
+          }
+          
+          private struct CorrectionRowEditor: View {
+              @Binding var row: CorrectionRow
+              let options: [Int]
+              let names: [Int: String]
+          
+              var body: some View {
+                  Form {
+                      Section("原文（変更不可）") {
+                          Text(row.original)
+                              .textSelection(.enabled)
+                          Text(String(format: "%.2f–%.2f秒", row.start, row.end))
+                              .font(.caption)
+                              .foregroundStyle(.secondary)
+                      }
+                      Section("修正後の発言") {
+                          TextEditor(text: $row.text).frame(minHeight: 160)
+                          Picker("話者", selection: $row.speakerID) {
+                              Text("話者不明").tag(-1)
+                              if row.originalSpeakerID == -2 {
+                                  Text("複数話者").tag(-2)
+                              }
+                              ForEach(options, id: \.self) { id in
+                                  let name = names[id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                  Text(name.isEmpty ? "話者\(id + 1)" : name).tag(id)
+                              }
+                          }
+                          Button("この発言を原文に戻す", role: .destructive) {
+                              row.text = row.original
+                              row.speakerID = row.originalSpeakerID
+                          }
+                      }
+                  }
+                  .navigationTitle("発言の修正")
+              }
+          }
+          SWIFT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/Examples/WhisperAX/WhisperAX/Views/ContentView.swift')
+          s = p.read_text()
+          def replace(old, new):
+              global s
+              assert s.count(old) == 1, f'Unexpected source: {old[:70]}'
+              s = s.replace(old, new)
+          replace('import SwiftUI\n', 'import SwiftUI\nimport UniformTypeIdentifiers\n')
+          replace('    @State private var selectedDisplayTab: DisplayTab = .transcription\n', '''    @State private var selectedDisplayTab: DisplayTab = .transcription
+              @State private var correctionRows: [CorrectionRow] = []
+              @State private var correctionNames: [Int: String] = [:]
+              @State private var correctionRawTranscript = ""
+              @State private var showCorrectionEditor = false
+          ''')
+          replace('    func resetState() {\n', '''    func resetState() {
+                  correctionRows = []
+                  correctionNames = [:]
+                  correctionRawTranscript = ""
+          ''')
+          replace('            .toolbar(content: {\n                ToolbarItem {\n                    Button {\n                        if !enableEagerDecoding {', '''            .sheet(isPresented: $showCorrectionEditor) {
+                          CorrectionEditor(rows: $correctionRows, names: $correctionNames,
+                                           rawTranscript: correctionRawTranscript)
+                      }
+                      .toolbar(content: {
+                          ToolbarItem {
+                              Button {
+                                  openCorrectionEditor()
+                              } label: {
+                                  Label("修正", systemImage: "square.and.pencil")
+                              }
+                              .disabled(isRecording || isTranscribing || isStreamMode || confirmedSegments.isEmpty)
+                          }
+                          ToolbarItem {
+                              Button {
+                                  if !enableEagerDecoding {''')
+          replace('    // MARK: - Transcription\n', '''    private func openCorrectionEditor() {
+                  if correctionRows.isEmpty {
+                      correctionRawTranscript = TranscriptionUtilities.formatSegments(
+                          confirmedSegments, withTimestamps: true
+                      ).joined(separator: "\\n")
+                      if !diarizedSpeakerSegments.isEmpty {
+                          correctionRows = diarizedSpeakerSegments.map { segment in
+                              CorrectionRow(start: segment.startTime, end: segment.endTime,
+                                            text: segment.text, speakers: segment.speaker.speakerIds)
+                          }
+                      } else {
+                          correctionRows = confirmedSegments.map { segment in
+                              CorrectionRow(start: segment.start, end: segment.end,
+                                            text: segment.text, speakers: [])
+                          }
+                      }
+                  }
+                  showCorrectionEditor = true
+              }
+          
+              // MARK: - Transcription
+          ''')
+          s += Path('editor.swift').read_text()
+          p.write_text(s)
+          PY
+          xcrun swiftc -frontend -parse source/Examples/WhisperAX/WhisperAX/Views/ContentView.swift
+      - name: Prepare iPhone target
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/Examples/WhisperAX/WhisperAX.xcodeproj/project.pbxproj')
+          lines = p.read_text().splitlines(keepends=True)
+          p.write_text(''.join(line for line in lines if not (line.strip().endswith(',') and ('1621BFDF2B74BF6E007FA014' in line or '1683EFF22B9FAFAD002448CD' in line))))
+          PY
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild -version
+          xcodebuild -project source/Examples/WhisperAX/WhisperAX.xcodeproj \
+            -scheme WhisperAX \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' ARCHS=arm64 \
+            PRODUCT_BUNDLE_IDENTIFIER=com.sasakyo013.whisperax.correction \
+            INFOPLIST_KEY_CFBundleDisplayName='Whisper修正' build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          ditto build/Build/Products/Release-iphoneos/WhisperAX.app Payload/WhisperAX.app
+          cp source/LICENSE Payload/WhisperAX.app/Argmax-LICENSE.txt
+          lipo -archs Payload/WhisperAX.app/WhisperAX
+          zip -qry WhisperAX-Correction.ipa Payload
+          unzip -t WhisperAX-Correction.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: WhisperAX-Correction-iPhone
+          path: WhisperAX-Correction.ipa
+          if-no-files-found: error
+          retention-days: 7
